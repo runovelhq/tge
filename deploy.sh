@@ -621,6 +621,14 @@ prompt_reboot_after_backend_switch(){
 install_files(){
   log "Installing V2rayTGE files..."
 
+  local preserve_active=0
+  if [[ -e /opt/v2raytge/active ]] ||
+     systemctl is-enabled --quiet tge-apply.service 2>/dev/null ||
+     systemctl is-enabled --quiet tge-apply.timer 2>/dev/null ||
+     systemctl is-enabled --quiet tge-apply.path 2>/dev/null; then
+    preserve_active=1
+  fi
+
   mkdir -p /opt/tge/bin
   mkdir -p /usr/local/sbin
   mkdir -p /opt/v2raytge
@@ -664,7 +672,20 @@ install_files(){
   install -m 0644 /opt/tge/systemd/tge-apply.service /etc/systemd/system/tge-apply.service
   install -m 0644 /opt/tge/systemd/tge-apply.path    /etc/systemd/system/tge-apply.path
   install -m 0644 /opt/tge/systemd/tge-apply.timer   /etc/systemd/system/tge-apply.timer
+  if [[ "$preserve_active" -eq 1 ]]; then
+    # Upgrade migration: older activated installations had no marker.  Infer
+    # their state from enabled self-healing units and keep them activated.
+    install -m 0644 /dev/null /opt/v2raytge/active
+    log "Preserved activated state for systemd self-healing."
+  fi
   systemctl daemon-reload
+  if [[ "$preserve_active" -eq 1 ]]; then
+    # Reload running units so upgrades do not retain the old RemainAfterExit or
+    # PathExists behavior in systemd's in-memory unit state.
+    systemctl restart tge-apply.service || warn "Could not immediately re-apply TGE routing after upgrade."
+    systemctl is-enabled --quiet tge-apply.path 2>/dev/null && systemctl restart tge-apply.path || true
+    systemctl is-enabled --quiet tge-apply.timer 2>/dev/null && systemctl restart tge-apply.timer || true
+  fi
 
   log "Installed:"
   log "  /usr/local/bin/tge"

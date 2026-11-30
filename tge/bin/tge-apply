@@ -34,6 +34,7 @@ TGE_EGRESS_MODE="${TGE_EGRESS_MODE:-v2raya_tun}"
 TGE_EDGE_MODE="${TGE_EDGE_MODE:-gre}"
 PRIMARY_NIC="${PRIMARY_NIC:-}"
 DIRECT_EDGE_GW="${DIRECT_EDGE_GW:-}"
+EDGE_RETURN_CIDRS="${EDGE_RETURN_CIDRS:-}"
 SERVER_GATEWAY="${SERVER_GATEWAY:-}"
 SERVER_GATEWAY_IF="${SERVER_GATEWAY_IF:-$PRIMARY_NIC}"
 WIREGUARD_IF="${WIREGUARD_IF:-wg0}"
@@ -68,12 +69,9 @@ case "$TGE_EGRESS_MODE" in
 esac
 
 default_gateway_for_iface(){
-  local iface="$1" gw
-  gw="$(ip route show default dev "$iface" 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n1)"
-  if [[ -z "$gw" ]]; then
-    gw="$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n1)"
-  fi
-  echo "$gw"
+  local iface="$1"
+  ip -4 route show table main default dev "$iface" 2>/dev/null |
+    awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") {seen[$(i+1)]=1}} END {for (gw in seen) {count++; value=gw} if(count==1) print value}'
 }
 
 if [[ "$TGE_EGRESS_MODE" == "server_gateway" ]]; then
@@ -343,7 +341,9 @@ if [[ "$TGE_EGRESS_MODE" == "server_gateway" ]]; then
   # This mode deliberately uses the host main table. Remove TGE policy-routing
   # state left by tun0/wg0 or older server-gateway implementations.
   delete_rule_pref_if_matching 100 "iif ${EDGE_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})"
+  delete_rule_pref_if_matching 105 "iif ${EDGE_IF} .*unreachable"
   delete_rule_pref_if_matching 110 "iif (tun0|wg0)( \\[detached\\])? .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})"
+  delete_rule_pref_if_matching 115 "iif (tun0|wg0)( \\[detached\\])? .*unreachable"
   ip route flush table "$V2RAY_TABLE" >/dev/null 2>&1 || true
   ip route flush table "$V2RAY_TABLE_ID" >/dev/null 2>&1 || true
 
@@ -376,10 +376,30 @@ fi
 ensure_rt_table "$V2RAY_TABLE_ID" "$V2RAY_TABLE"
 
 # 3) Routes in v2ray table (safe replace; DOES NOT touch main default route)
-if [[ "$TGE_EGRESS_MODE" == "server_gateway" ]]; then
-  ip route replace default via "$SERVER_GATEWAY" dev "$SERVER_GATEWAY_IF" table "$V2RAY_TABLE"
-else
-  ip route replace default dev "$TUN_IF" table "$V2RAY_TABLE"
+ip route replace default dev "$TUN_IF" table "$V2RAY_TABLE"
+
+direct_edge_gateway_onlink(){
+  local line
+  [[ -n "$DIRECT_EDGE_GW" ]] || return 0
+  line="$(ip -4 route get "$DIRECT_EDGE_GW" oif "$EDGE_IF" 2>/dev/null | head -n1)"
+  if [[ -z "$line" || ! "$line" =~ [[:space:]]dev[[:space:]]${EDGE_IF}([[:space:]]|$) || "$line" =~ [[:space:]]via[[:space:]] ]]; then
+    log "ERROR: DIRECT_EDGE_GW=$DIRECT_EDGE_GW is not directly on-link through $EDGE_IF."
+    log "ERROR: refusing to install a route to the gateway via itself; verify the edge interface/VRF and next-hop."
+    return 74
+  fi
+}
+
+if [[ "$TGE_EDGE_MODE" == "direct" ]]; then
+  direct_edge_gateway_onlink
+  if [[ -n "$DIRECT_EDGE_GW" ]]; then
+    # The gateway is the destination of this host route, never its next-hop.
+    ip route replace "$(normalize_host_cidr "$DIRECT_EDGE_GW")" dev "$EDGE_IF" scope link table "$V2RAY_TABLE"
+  fi
+  if [[ -n "$EDGE_RETURN_CIDRS" ]]; then
+    for cidr in $(echo "$EDGE_RETURN_CIDRS" | tr ',' ' '); do
+      ip route replace "$(normalize_host_cidr "$cidr")" dev "$EDGE_IF" scope link table "$V2RAY_TABLE"
+    done
+  fi
 fi
 
 # LAN CIDRs (comma separated)
@@ -409,6 +429,24 @@ fi
 ensure_rule_pref 100 "iif ${EDGE_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})" \
   ip rule add pref 100 iif "$EDGE_IF" lookup "$V2RAY_TABLE"
 
+ensure_fail_closed_rule(){
+  local pref="$1" iface="$2" line
+  line="$(ip -o rule show 2>/dev/null | awk -v p="${pref}:" '$1==p{print; exit}')"
+  if [[ -z "$line" ]]; then
+    ip rule add pref "$pref" iif "$iface" unreachable
+    return 0
+  fi
+  if echo "$line" | grep -qE "iif ${iface}( \\[detached\\])?.*unreachable"; then
+    return 0
+  fi
+  log "ERROR: policy-rule preference $pref is occupied and prevents TGE fail-closed routing: [$line]"
+  return 75
+}
+
+# If the egress default disappears, selected edge traffic must not fall through
+# to main and leak through the VPS uplink while the timer repairs the route.
+ensure_fail_closed_rule 105 "$EDGE_IF"
+
 if [[ "$TGE_EDGE_MODE" == "gre" ]]; then
   rule101_line="$(ip -o rule show 2>/dev/null | awk '$1=="101:"{print; exit}')"
   if [[ -n "$rule101_line" ]] && ! echo "$rule101_line" | grep -qE "to ${GRE_SUBNET_RE} .*lookup main"; then
@@ -419,6 +457,13 @@ if [[ "$TGE_EDGE_MODE" == "gre" ]]; then
   # Stability helper: keep GRE subnet route lookups in main table.
   ensure_rule_pref 101 "to ${GRE_SUBNET_RE} .*lookup main" \
     ip rule add pref 101 to "$GRE_SUBNET" lookup main
+
+  # GRE_REMOTE_IP is the outer transport endpoint, not the peer address inside
+  # GRE.  Keep it on the infrastructure route/table resolved by the host.
+  GRE_ENDPOINT_TABLE="$(route_lookup_table_for_destination "$GRE_REMOTE_IP")"
+  GRE_REMOTE_RE="${GRE_REMOTE_IP//./\\.}"
+  ensure_rule_pref 102 "to ${GRE_REMOTE_RE}(/32)? .*lookup ${GRE_ENDPOINT_TABLE}" \
+    ip rule add pref 102 to "${GRE_REMOTE_IP}/32" lookup "$GRE_ENDPOINT_TABLE"
 fi
 
 if [[ "$TGE_EGRESS_MODE" == "server_gateway" && "$TUN_IF" == "$EDGE_IF" ]]; then
@@ -429,13 +474,16 @@ if [[ "$TGE_EGRESS_MODE" == "server_gateway" && "$TUN_IF" == "$EDGE_IF" ]]; then
 else
   rule110_line="$(ip -o rule show 2>/dev/null | awk '$1=="110:"{print; exit}')"
   if [[ -n "$rule110_line" ]] \
-    && ! echo "$rule110_line" | grep -qE "iif ${TUN_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})" \
+    && ! echo "$rule110_line" | grep -qE "iif ${TUN_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID}).*suppress_prefixlength 0" \
     && echo "$rule110_line" | grep -qE "lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})"; then
-    log "INFO: pref 110 belongs to TGE but targets a different egress interface; replacing. line=[$rule110_line]"
+    log "INFO: pref 110 belongs to TGE but lacks the expected interface/default suppression; replacing. line=[$rule110_line]"
     ip rule del pref 110 || true
   fi
-  ensure_rule_pref 110 "iif ${TUN_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID})" \
-    ip rule add pref 110 iif "$TUN_IF" lookup "$V2RAY_TABLE"
+  ensure_rule_pref 110 "iif ${TUN_IF} .*lookup (${V2RAY_TABLE}|${V2RAY_TABLE_ID}).*suppress_prefixlength 0" \
+    ip rule add pref 110 iif "$TUN_IF" lookup "$V2RAY_TABLE" suppress_prefixlength 0
+  # Return packets without an explicit edge/LAN route must not loop to the
+  # egress default or fall through to main.
+  ensure_fail_closed_rule 115 "$TUN_IF"
 fi
 
 ip route flush cache || true

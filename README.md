@@ -150,8 +150,11 @@ V2rayTGE only:
 ### 2) Policy Routing Rules
 V2rayTGE ensures these rules exist (and does not delete/flush others):
 - `pref 100`: traffic **incoming on selected edge interface** → `lookup v2ray`
-- `pref 110`: helper rule for traffic involving the selected egress interface → `lookup v2ray`
-- `pref 101`: keep GRE subnet stable in `main` (GRE mode only)
+- `pref 105`: fail closed if selected edge traffic has no route in `v2ray` (prevents fallback/leakage through `main`)
+- `pref 110`: return traffic entering the egress interface → `lookup v2ray suppress_prefixlength 0` (uses explicit edge/LAN routes but never loops into the policy default)
+- `pref 115`: fail closed if egress-return traffic has no explicit return route
+- `pref 101`: keep the GRE **inner tunnel subnet/peer** in `main` (GRE mode only)
+- `pref 102`: keep the GRE **outer endpoint** in its resolved infrastructure routing table (GRE mode only)
 
 These policy rules are only used by the `v2raya_tun` and `wireguard` backends. In `server_gateway` mode, TGE removes its old `pref 100/110` rules, empties its dedicated table, and uses the host `main` default route.
 
@@ -240,6 +243,7 @@ The wizard asks you step-by-step:
 * edge mode: `gre` or `direct`
 * GRE remote IP and tunnel IP/CIDR only when GRE mode is selected
 * Forti/edge next-hop IP only when direct mode is selected; the server default gateway is suggested automatically
+* optional additional on-link edge/probe return IPs or CIDRs for probes whose source differs from the direct next-hop
 * one or more LAN CIDRs (validated: correct format, no duplicates, no overlap)
 * MSS clamp only when GRE mode is selected
 * v2rayA GUI port (default 2017) only for v2rayA mode
@@ -258,6 +262,10 @@ At the end it:
 In WireGuard mode, activation starts `wg-quick@<interface>`, skips v2rayA startup, and uses the WireGuard interface as the egress tunnel.
 
 In server-gateway mode, activation skips both v2rayA and WireGuard startup, MASQUERADEs configured LAN CIDRs plus probes sourced by the upstream gateway, and forwards them with the host main default route. This allows FortiGate SD-WAN health checks to traverse TGE without gateway-specific source routing or RPF exceptions.
+
+For Direct mode, TGE installs the edge next-hop itself as an on-link host route in the policy table (for example, `EDGE_RETURN_IP/32 dev EDGE_IF scope link`). It never configures the gateway as the next-hop to itself. `EDGE_RETURN_CIDRS` can list additional directly reachable probe sources. Gateway discovery is restricted to the selected interface and returns no suggestion when multiple different defaults are ambiguous; it never silently borrows a default from another interface or VRF.
+
+For GRE mode, `GRE_TUN_IP` is the server address inside the tunnel, the complementary address in that subnet is the inner peer, and `GRE_REMOTE_IP` is the outer GRE transport endpoint. LAN return routes use `gre-egress`; the inner subnet remains reachable through `main`, while the outer endpoint is kept in the infrastructure table resolved by the host. TGE does not treat the outer endpoint, the inner peer, the infrastructure gateway, or LANs behind the edge as interchangeable and does not add Direct-mode gateway routes to GRE.
 
 ### Edit Configuration
 
@@ -311,13 +319,16 @@ In v2rayA (Step 0 guide used by wizard):
 3. From Right-Above Dashboard click Setting
 4. Set Transparent Proxy/System Proxy -> On: Do Not Split Traffic
 5. Set Transpatent Proxy/System Proxy Implementation -> system tun
-6. Set Prevent DNS Spoofing -> Forward DNS Request
-7. (optional) Set Automatically Update Subscriptions -> Update When Service Start
-8. Click Save and Apply
-9. In Dashboard click [Select] on desired connection
-10. From Left-Above Dashboard click Ready/Start
-11. Return to server CLI and continue setup wizard
-12. V2rayTGE services then apply routing/firewall rules automatically
+6. Enable **System TUN** and set **Auto Route = Off/Disabled**
+7. Set Prevent DNS Spoofing -> Forward DNS Request
+8. (optional) Set Automatically Update Subscriptions -> Update When Service Start
+9. Click Save and Apply
+10. In Dashboard click [Select] on desired connection
+11. Confirm Auto Route is still disabled, then click Ready/Start
+12. Return to server CLI and Activate TGE
+13. V2rayTGE services then apply routing/firewall and edge-return rules automatically
+
+This is required for both **Direct + v2raya_tun** and **GRE + v2raya_tun**. TGE, not v2rayA Auto Route, owns policy routing for transit traffic and its return paths.
 
 ---
 
@@ -358,11 +369,13 @@ Installed units:
 * `tge-gre.service`
   Ensures GRE tunnel exists in GRE mode; no-op in direct mode (**idempotent, no delete**)
 * `tge-apply.service`
-  Ensures policy routing + iptables, plus GRE MSS fix when applicable (**no flush**)
+  Re-runnable oneshot that ensures policy routing + iptables, plus GRE MSS fix when applicable (**no flush**, no `RemainAfterExit` latch)
 * `tge-apply.path`
-  Triggers apply when `tun0` appears
+  Triggers apply when an interface is added or removed (`PathChanged=/sys/class/net`, so an already-present interface does not create a trigger loop)
 * `tge-apply.timer`
-  Periodic safe ensure (failsafe)
+  Periodic safe ensure after the previous run becomes inactive; repairs a deleted policy route even when no interface event occurs
+
+Activate creates `/opt/v2raytge/active`; all systemd apply triggers require it. Deactivate removes the marker before stopping path/timer/service units, so a queued event cannot recreate routes afterward. Upgrades infer and preserve the marker for older installations whose apply units were already enabled, then reload/restart those units so the new trigger semantics take effect.
 
 So it survives:
 
@@ -382,9 +395,12 @@ Checks:
 
 * selected edge interface exists (`gre-egress` in GRE mode, primary NIC in direct mode)
 * direct-mode LAN return routes use the configured edge next-hop when set
+* policy-table registration is present and conflict-free
 * `tun0` exists
 * required `ip rule` entries exist
-* `v2ray` table routes exist
+* the egress default route and fail-closed rules exist
+* the Direct edge next-hop and additional probe-return routes exist (reported separately from the default)
+* GRE inner subnet and outer endpoint use their distinct return paths
 * MSS clamp rule exists in GRE mode; skipped in direct mode
 * optional quick curl test from the gateway
 
@@ -461,8 +477,10 @@ sudo systemctl restart tge-apply.service
 
 ```bash
 sudo tge-health
-ip -o rule show | egrep '^(100|101|110):'
+ip -o rule show | egrep '^(100|101|102|105|110|115):'
 ```
+
+For `v2raya_tun`, verify **System TUN is enabled and Auto Route is disabled** before Start/Activate. This applies to both Direct and GRE edge modes. Enabling v2rayA Auto Route can replace or reprioritize management return paths and disconnect SSH and the v2rayA web panel. If the policy default is missing, `tge-health` reports it separately and TGE's fail-closed rule prevents selected traffic from silently falling back to the VPS `main` default while the timer repairs it.
 
 ---
 

@@ -231,7 +231,117 @@ join_by_comma(){
 
 ensure_rt_table(){
   local id="$1" name="$2"
-  grep -qE "^[[:space:]]*${id}[[:space:]]+${name}[[:space:]]*$" /etc/iproute2/rt_tables || echo "${id} ${name}" >> /etc/iproute2/rt_tables
+  local etc_dir="${TGE_RT_TABLES_ETC_DIR:-/etc/iproute2}"
+  local vendor_dir="${TGE_RT_TABLES_VENDOR_DIR:-/usr/lib/iproute2}"
+  local share_dir="${TGE_RT_TABLES_SHARE_DIR:-/usr/share/iproute2}"
+  local target="$etc_dir/rt_tables" file line parsed_id parsed_name exact=0
+  local -a files=()
+
+  [[ "$id" =~ ^[0-9]+$ ]] || {
+    echo "[routing][ERROR] routing table ID must be numeric: $id" >&2
+    return 70
+  }
+  (( 10#$id >= 1 && 10#$id <= 4294967295 )) || {
+    echo "[routing][ERROR] routing table ID $id is outside the usable IPv4 range 1..4294967295." >&2
+    return 70
+  }
+  case "$((10#$id))" in
+    253|254|255)
+      echo "[routing][ERROR] routing table ID $id is reserved by iproute2." >&2
+      return 70
+      ;;
+  esac
+  [[ "$name" =~ ^[A-Za-z0-9_.-]+$ ]] || {
+    echo "[routing][ERROR] unsafe routing table name: $name" >&2
+    return 70
+  }
+
+  # iproute2 reads the legacy file plus distribution/vendor drop-ins.  Inspect
+  # all of them before writing the compatibility file used on Ubuntu releases.
+  [[ -f "$target" ]] && files+=("$target")
+  [[ -f "$share_dir/rt_tables" ]] && files+=("$share_dir/rt_tables")
+  shopt -s nullglob
+  files+=("$etc_dir"/rt_tables.d/*.conf "$vendor_dir"/rt_tables.d/*.conf "$share_dir"/rt_tables.d/*.conf)
+  shopt -u nullglob
+
+  for file in "${files[@]}"; do
+    [[ -r "$file" ]] || continue
+    while read -r line; do
+      line="${line%%#*}"
+      read -r parsed_id parsed_name _ <<< "$line"
+      [[ -n "${parsed_id:-}" && -n "${parsed_name:-}" ]] || continue
+      if [[ "$parsed_id" == "$id" && "$parsed_name" == "$name" ]]; then
+        exact=1
+        continue
+      fi
+      if [[ "$parsed_id" == "$id" ]]; then
+        echo "[routing][ERROR] table ID $id is already mapped to '$parsed_name' in $file; cannot map it to '$name'." >&2
+        return 71
+      fi
+      if [[ "$parsed_name" == "$name" ]]; then
+        echo "[routing][ERROR] table name '$name' is already mapped to ID $parsed_id in $file; cannot map it to $id." >&2
+        return 72
+      fi
+    done < "$file"
+  done
+
+  (( exact == 0 )) || return 0
+
+  mkdir -p "$etc_dir"
+  if [[ ! -e "$target" && -r "$share_dir/rt_tables" ]]; then
+    # Newer iproute2 packages may ship the base mapping in /usr/share.  Since
+    # an /etc file takes precedence, seed it from that file before extending
+    # it so creating the override does not hide distribution mappings.
+    install -m 0644 "$share_dir/rt_tables" "$target"
+  else
+    touch "$target"
+  fi
+  printf '%s %s\n' "$id" "$name" >> "$target"
+}
+
+rt_table_mapping_ok(){
+  local id="$1" name="$2"
+  local etc_dir="${TGE_RT_TABLES_ETC_DIR:-/etc/iproute2}"
+  local vendor_dir="${TGE_RT_TABLES_VENDOR_DIR:-/usr/lib/iproute2}"
+  local share_dir="${TGE_RT_TABLES_SHARE_DIR:-/usr/share/iproute2}"
+  local file line parsed_id parsed_name exact=0 conflict=0
+  local -a files=()
+  [[ -f "$etc_dir/rt_tables" ]] && files+=("$etc_dir/rt_tables")
+  [[ -f "$share_dir/rt_tables" ]] && files+=("$share_dir/rt_tables")
+  shopt -s nullglob
+  files+=("$etc_dir"/rt_tables.d/*.conf "$vendor_dir"/rt_tables.d/*.conf "$share_dir"/rt_tables.d/*.conf)
+  shopt -u nullglob
+  for file in "${files[@]}"; do
+    [[ -r "$file" ]] || continue
+    while read -r line; do
+      line="${line%%#*}"
+      read -r parsed_id parsed_name _ <<< "$line"
+      [[ -n "${parsed_id:-}" && -n "${parsed_name:-}" ]] || continue
+      [[ "$parsed_id" == "$id" && "$parsed_name" == "$name" ]] && exact=1
+      if [[ ( "$parsed_id" == "$id" && "$parsed_name" != "$name" ) ||
+            ( "$parsed_name" == "$name" && "$parsed_id" != "$id" ) ]]; then
+        conflict=1
+      fi
+    done < "$file"
+  done
+  (( exact == 1 && conflict == 0 ))
+}
+
+normalize_host_cidr(){
+  local value="$1"
+  [[ "$value" == */* ]] && printf '%s\n' "$value" || printf '%s/32\n' "$value"
+}
+
+iface_vrf_master(){
+  local iface="$1"
+  ip -o link show dev "$iface" 2>/dev/null | sed -n 's/.* master \([^ ]*\).*/\1/p' | head -n1
+}
+
+route_lookup_table_for_destination(){
+  local destination="$1" line table
+  line="$(ip -4 route get "$destination" 2>/dev/null | head -n1)"
+  table="$(awk '{for(i=1;i<=NF;i++) if($i=="table") {print $(i+1); exit}}' <<< "$line")"
+  printf '%s\n' "${table:-main}"
 }
 
 # robust pref check using ip -o output

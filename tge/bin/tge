@@ -618,12 +618,16 @@ v2rayA GUI
   2) From Right-Above Dashboard click Setting
   3) Set Transparent Proxy/System Proxy --> On: Do Not Split Traffic
   4) Set Transpatent Proxy/System Proxy Implementation --> system tun
-  5) Set Prevent DNS Spoofing --> Forward DNS Request
-  6) (optional) Set Automatically Update Subscriptions --> Update When Service Start
-  7) Click Save and Apply
-  8) In Dashboard click [Select] on desired connection
-  9) From Left-Above Dashboard click Ready/Start
-  10) Return to server CLI and continue setup wizard
+  5) Enable System TUN and set Auto Route --> Off/Disabled (required)
+  6) Set Prevent DNS Spoofing --> Forward DNS Request
+  7) (optional) Set Automatically Update Subscriptions --> Update When Service Start
+  8) Click Save and Apply
+  9) In Dashboard click [Select] on desired connection
+  10) Confirm Auto Route is still disabled, then click Ready/Start
+  11) Return to server CLI and Activate TGE
+
+- Auto Route must remain disabled in both Direct and GRE modes when egress is v2raya_tun.
+- TGE manages transit policy routing and edge return routes. v2rayA Auto Route can change management return paths and disconnect SSH and the web panel.
 
 MTU/MSS note (important)
 - GRE mode: if ping works but HTTPS/TLS stalls, you likely have PMTU blackhole.
@@ -677,6 +681,7 @@ load_tge_config() {
   TGE_EDGE_MODE="${TGE_EDGE_MODE:-gre}"
   PRIMARY_NIC="${PRIMARY_NIC:-}"
   DIRECT_EDGE_GW="${DIRECT_EDGE_GW:-}"
+  EDGE_RETURN_CIDRS="${EDGE_RETURN_CIDRS:-}"
   SERVER_GATEWAY="${SERVER_GATEWAY:-}"
   SERVER_GATEWAY_IF="${SERVER_GATEWAY_IF:-$PRIMARY_NIC}"
   WIREGUARD_IF="${WIREGUARD_IF:-wg0}"
@@ -715,6 +720,7 @@ write_tge_config() {
     write_env_line TGE_EDGE_MODE
     write_env_line PRIMARY_NIC
     write_env_line DIRECT_EDGE_GW
+    write_env_line EDGE_RETURN_CIDRS
     write_env_line SERVER_GATEWAY
     write_env_line SERVER_GATEWAY_IF
     write_env_line WIREGUARD_IF
@@ -774,6 +780,13 @@ validate_tge_config() {
   validate_ipv4_value "$GRE_LOCAL_IP" || { echo "Invalid GRE_LOCAL_IP: $GRE_LOCAL_IP"; return 1; }
   validate_ipv4_value "$GRE_REMOTE_IP" || { echo "Invalid GRE_REMOTE_IP: $GRE_REMOTE_IP"; return 1; }
   validate_ipv4_value "$DIRECT_EDGE_GW" || { echo "Invalid DIRECT_EDGE_GW: $DIRECT_EDGE_GW"; return 1; }
+  for cidr in $(echo "$EDGE_RETURN_CIDRS" | tr ',' ' '); do
+    if [[ "$cidr" == */* ]]; then
+      validate_cidr_value "$cidr" || { echo "Invalid edge return CIDR: $cidr"; return 1; }
+    else
+      validate_ipv4_value "$cidr" || { echo "Invalid edge return IP: $cidr"; return 1; }
+    fi
+  done
   validate_ipv4_value "$SERVER_GATEWAY" || { echo "Invalid SERVER_GATEWAY: $SERVER_GATEWAY"; return 1; }
   [[ "$GRE_MTU" =~ ^[0-9]+$ ]] || { echo "GRE_MTU must be numeric."; return 1; }
   [[ "$MSS_CLAMP" =~ ^[0-9]+$ ]] || { echo "MSS_CLAMP must be numeric."; return 1; }
@@ -836,6 +849,7 @@ edit_config_menu() {
     echo "17) Egress interface override    [${TUN_IF:-<blank>}]"
     echo "18) v2rayA GUI port              [$V2RAYA_GUI_PORT]"
     echo "19) Firewall backend             [$TGE_FIREWALL_BACKEND]"
+    echo "20) Extra edge/probe return CIDRs [${EDGE_RETURN_CIDRS:-<blank>}]"
     echo "A) Apply saved configuration"
     echo "0) Back"
     echo
@@ -860,6 +874,7 @@ edit_config_menu() {
       17) edit_config_value TUN_IF "Egress interface override" ;;
       18) edit_config_value V2RAYA_GUI_PORT "v2rayA GUI port" ;;
       19) edit_config_value TGE_FIREWALL_BACKEND "Firewall backend (legacy/nft)" ;;
+      20) edit_config_value EDGE_RETURN_CIDRS "Extra on-link edge/probe return IPs or CIDRs (comma-separated)" ;;
       A|a) run_and_capture_error "Apply Saved Configuration" /usr/local/sbin/tge-ctl --activate || true; pause ;;
       0) return 0 ;;
       *) LAST_ERROR="Invalid edit selection: $edit_choice" ;;
