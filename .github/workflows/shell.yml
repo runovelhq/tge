@@ -21,8 +21,12 @@ jobs:
         run: |
           bash -n deploy.sh
           bash -n tge/bin/tge
+          for script in tge/bin/*; do bash -n "$script" || exit; done
           bash -n tests/test_repository_bridge.sh
+          bash -n tests/test_routing_regressions.sh
       - name: Check whitespace
         run: git diff --check
       - name: Run repository bridge tests
         run: bash tests/test_repository_bridge.sh
+      - name: Run routing regression tests
+        run: bash tests/test_routing_regressions.sh

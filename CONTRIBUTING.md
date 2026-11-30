@@ -34,7 +34,9 @@ Run before submitting:
 ```bash
 bash -n deploy.sh
 bash -n tge/bin/tge
+for script in tge/bin/*; do bash -n "$script" || exit; done
 bash tests/test_repository_bridge.sh
+bash tests/test_routing_regressions.sh
 git diff --check
 ```
 

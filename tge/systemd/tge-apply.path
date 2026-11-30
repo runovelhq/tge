@@ -1,8 +1,8 @@
 [Unit]
-Description=TGE: Trigger apply when tun0 appears
+Description=TGE: Trigger apply when a network interface appears or disappears
 
 [Path]
-PathExists=/sys/class/net/tun0
+PathChanged=/sys/class/net
 Unit=tge-apply.service
 
 [Install]

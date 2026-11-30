@@ -13,6 +13,7 @@ TGE_EGRESS_MODE="${TGE_EGRESS_MODE:-v2raya_tun}"
 TGE_EDGE_MODE="${TGE_EDGE_MODE:-gre}"
 PRIMARY_NIC="${PRIMARY_NIC:-}"
 DIRECT_EDGE_GW="${DIRECT_EDGE_GW:-}"
+EDGE_RETURN_CIDRS="${EDGE_RETURN_CIDRS:-}"
 SERVER_GATEWAY="${SERVER_GATEWAY:-}"
 SERVER_GATEWAY_IF="${SERVER_GATEWAY_IF:-$PRIMARY_NIC}"
 WIREGUARD_IF="${WIREGUARD_IF:-wg0}"
@@ -42,6 +43,8 @@ echo "[info] egress mode: $TGE_EGRESS_MODE"
 echo "[info] edge mode: $TGE_EDGE_MODE"
 echo "[info] edge interface: ${EDGE_IF:-<missing>}"
 echo "[info] egress interface: $TUN_IF"
+edge_vrf="$(iface_vrf_master "${EDGE_IF:-}" || true)"
+echo "[info] edge VRF/master: ${edge_vrf:-none (main routing domain)}"
 if [[ "$TGE_EGRESS_MODE" == "server_gateway" ]]; then
   echo "[info] server egress gateway: ${SERVER_GATEWAY:-<not set>} via ${SERVER_GATEWAY_IF:-<not set>}"
 fi
@@ -56,6 +59,19 @@ ok=1
 chk(){ local n="$1"; shift; if "$@"; then echo "[OK]  $n"; else echo "[BAD] $n"; ok=0; fi; }
 rule_has(){ ip -o rule show | grep -qE "$1"; }
 link_exists(){ ip link show "$1" >/dev/null 2>&1; }
+table_routes(){ ip route show table "$V2RAY_TABLE" 2>/dev/null || ip route show table "$V2RAY_TABLE_ID" 2>/dev/null; }
+policy_default_ok(){ table_routes | grep -qE "^default dev ${TUN_IF}([[:space:]]|$)"; }
+policy_route_onlink(){
+  local cidr="$1"
+  cidr="$(normalize_host_cidr "$cidr")"
+  table_routes | awk -v cidr="$cidr" -v iface="$EDGE_IF" '
+    ($1 == cidr || $1 "/32" == cidr) && $2 == "dev" && $3 == iface {
+      for (i = 4; i < NF; i++)
+        if ($i == "scope" && $(i+1) == "link") found = 1
+    }
+    END { exit !found }
+  '
+}
 case "$TGE_EGRESS_MODE" in
   v2raya_tun|wireguard|server_gateway) ;;
   *)
@@ -141,12 +157,27 @@ if [[ "$TGE_EGRESS_MODE" == "server_gateway" ]]; then
   chk "FORWARD edge->server gateway" iptables -C FORWARD -i "$EDGE_IF" -o "$SERVER_GATEWAY_IF" -j ACCEPT
   chk "gateway/SD-WAN probe NAT" server_gateway_probe_nat_ok
 else
+  chk "routing table mapping $V2RAY_TABLE_ID=$V2RAY_TABLE" rt_table_mapping_ok "$V2RAY_TABLE_ID" "$V2RAY_TABLE"
   chk "rule 100" bash -lc "ip -o rule show | grep -qE '100:.*iif $EDGE_IF.*lookup ($V2RAY_TABLE|$V2RAY_TABLE_ID)' || ip -o rule show | grep -qE 'iif $EDGE_IF.*lookup ($V2RAY_TABLE|$V2RAY_TABLE_ID)'"
+  chk "rule 105 fail-closed for edge ingress" bash -lc "ip -o rule show | grep -qE '105:.*iif $EDGE_IF.*unreachable'"
   if [[ "$TGE_EDGE_MODE" == "gre" ]]; then
     chk "rule 101" bash -lc "ip -o rule show | grep -qE '101:.*to $GRE_SUBNET.*lookup main' || ip -o rule show | grep -qE 'to $GRE_SUBNET.*lookup main'"
+    gre_endpoint_table="$(route_lookup_table_for_destination "${GRE_REMOTE_IP:-}")"
+    chk "GRE outer endpoint stays in infrastructure table ($gre_endpoint_table)" bash -lc "ip -o rule show | grep -qE '102:.*to ${GRE_REMOTE_IP}(/32)?.*lookup $gre_endpoint_table'"
   fi
-  chk "rule 110" bash -lc "ip -o rule show | grep -qE '110:.*iif $TUN_IF.*lookup ($V2RAY_TABLE|$V2RAY_TABLE_ID)' || ip -o rule show | grep -qE 'iif $TUN_IF.*lookup ($V2RAY_TABLE|$V2RAY_TABLE_ID)'"
-  chk "route default in $V2RAY_TABLE" bash -lc "ip route show table $V2RAY_TABLE | grep -qE \"^default dev $TUN_IF\" || ip route show table $V2RAY_TABLE_ID | grep -qE \"^default dev $TUN_IF\""
+  chk "rule 110 return lookup (policy default suppressed)" bash -lc "ip -o rule show | grep -qE '110:.*iif $TUN_IF.*lookup ($V2RAY_TABLE|$V2RAY_TABLE_ID).*suppress_prefixlength 0'"
+  chk "rule 115 fail-closed for egress return" bash -lc "ip -o rule show | grep -qE '115:.*iif $TUN_IF.*unreachable'"
+  chk "egress default route in $V2RAY_TABLE" policy_default_ok
+  if [[ "$TGE_EDGE_MODE" == "direct" ]]; then
+    if [[ -n "$DIRECT_EDGE_GW" ]]; then
+      chk "direct edge next-hop return route ($DIRECT_EDGE_GW via $EDGE_IF scope link)" policy_route_onlink "$DIRECT_EDGE_GW"
+    else
+      echo "[WARN] DIRECT_EDGE_GW is empty; no dedicated edge next-hop return route is expected."
+    fi
+    for cidr in $(echo "$EDGE_RETURN_CIDRS" | tr ',' ' '); do
+      chk "extra edge/probe return route ($cidr via $EDGE_IF)" policy_route_onlink "$cidr"
+    done
+  fi
   chk "FORWARD edge->egress" iptables -C FORWARD -i "$EDGE_IF" -o "$TUN_IF" -j ACCEPT
   chk "FORWARD egress->edge established" iptables -C FORWARD -i "$TUN_IF" -o "$EDGE_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 fi

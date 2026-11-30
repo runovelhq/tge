@@ -4,6 +4,7 @@ set -euo pipefail
 ETC_DIR="/opt/v2raytge"
 CFG="$ETC_DIR/config.env"
 LOG_DIR="/var/log/v2raytge"
+ACTIVE_MARKER="$ETC_DIR/active"
 mkdir -p "$LOG_DIR"
 
 . "$ETC_DIR/tge-lib.sh"
@@ -80,7 +81,7 @@ enable_units() {
     systemctl disable --now tge-gre.service || true
   fi
   systemctl enable --now tge-apply.service
-  if [[ "${TGE_EGRESS_MODE:-v2raya_tun}" == "v2raya_tun" ]]; then
+  if [[ "${TGE_EGRESS_MODE:-v2raya_tun}" != "server_gateway" ]]; then
     systemctl enable --now tge-apply.path
   else
     systemctl disable --now tge-apply.path || true
@@ -114,6 +115,12 @@ activate() {
     exit 40
   fi
 
+  if [[ "$TGE_EGRESS_MODE" != "server_gateway" ]]; then
+    # Fail before enabling self-healing if the requested name/ID conflicts
+    # with an existing iproute2 mapping. Also prepares a truly fresh host.
+    ensure_rt_table "$V2RAY_TABLE_ID" "$V2RAY_TABLE"
+  fi
+
 
   if [[ "$TGE_EGRESS_MODE" == "wireguard" ]]; then
     systemctl enable --now "wg-quick@${WIREGUARD_IF}" || {
@@ -126,6 +133,10 @@ activate() {
   else
     echo "[tge-ctl] Server gateway egress selected; skipping v2rayA/WireGuard startup."
   fi
+
+  # Persistent marker lets boot/path/timer triggers distinguish an activated
+  # installation from one that was explicitly deactivated.
+  install -m 0644 /dev/null "$ACTIVE_MARKER"
 
   # Enable self-healing
   enable_units
@@ -149,16 +160,22 @@ deactivate() {
   echo "[tge-ctl] Deactivating (safe; no flush)..."
 
   # Stop self-healing first (prevents re-adding while removing)
+  rm -f "$ACTIVE_MARKER"
   disable_units
 
   # Remove ONLY our known rules if present (no flush)
   # ip rules (only if exactly match existing line)
   safe_ip_rule_del 100 "iif $EDGE_IF lookup $V2RAY_TABLE"
   safe_ip_rule_del 100 "iif $EDGE_IF lookup $V2RAY_TABLE_ID"
+  delete_rule_pref_if_matching 105 "iif ${EDGE_IF}( \\[detached\\])?.*unreachable"
   safe_ip_rule_del 110 "iif $TUN_IF lookup $V2RAY_TABLE"
   safe_ip_rule_del 110 "iif $TUN_IF lookup $V2RAY_TABLE_ID"
+  delete_rule_pref_if_matching 115 "iif ${TUN_IF}( \\[detached\\])?.*unreachable"
   if [[ "$TGE_EDGE_MODE" == "gre" ]]; then
     safe_ip_rule_del 101 "to $GRE_SUBNET_GREP lookup main" || true
+    if [[ -n "${GRE_REMOTE_IP:-}" ]]; then
+      delete_rule_pref_if_matching 102 "to ${GRE_REMOTE_IP//./\\.}(/32)?.*lookup "
+    fi
   fi
 
   # Remove iptables rules that belong to us (best-effort)

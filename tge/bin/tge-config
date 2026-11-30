@@ -14,7 +14,7 @@ if [[ -r "$META_FILE" ]]; then
 fi
 
 need_root
-default_egress_mode="${TGE_EGRESS_MODE:-v2raya_tun}"; default_edge_mode="${TGE_EDGE_MODE:-gre}"; default_direct_edge_gw="${DIRECT_EDGE_GW:-}"; default_server_gateway="${SERVER_GATEWAY:-}"; default_server_gateway_if="${SERVER_GATEWAY_IF:-}"; default_gre_remote_ip="${GRE_REMOTE_IP:-}"; default_gre_tun_ip="${GRE_TUN_IP:-10.255.255.2/30}"; default_lan_cidr="${LAN_CIDRS:-192.168.0.0/16}"; default_gre_mtu="${GRE_MTU:-1476}"; default_mss="${MSS_CLAMP:-1436}"; default_gui_port="${V2RAYA_GUI_PORT:-2017}"; default_wg_if="${WIREGUARD_IF:-wg0}"
+default_egress_mode="${TGE_EGRESS_MODE:-v2raya_tun}"; default_edge_mode="${TGE_EDGE_MODE:-gre}"; default_direct_edge_gw="${DIRECT_EDGE_GW:-}"; default_edge_return_cidrs="${EDGE_RETURN_CIDRS:-}"; default_server_gateway="${SERVER_GATEWAY:-}"; default_server_gateway_if="${SERVER_GATEWAY_IF:-}"; default_gre_remote_ip="${GRE_REMOTE_IP:-}"; default_gre_tun_ip="${GRE_TUN_IP:-10.255.255.2/30}"; default_lan_cidr="${LAN_CIDRS:-192.168.0.0/16}"; default_gre_mtu="${GRE_MTU:-1476}"; default_mss="${MSS_CLAMP:-1436}"; default_gui_port="${V2RAYA_GUI_PORT:-2017}"; default_wg_if="${WIREGUARD_IF:-wg0}"
 
 preview_nic="$(guess_primary_nic)"
 [[ -n "$preview_nic" ]] || preview_nic="eth0"
@@ -22,6 +22,8 @@ preview_ip="$(iface_ipv4 "$preview_nic" || true)"
 [[ -n "$preview_ip" ]] || preview_ip="<VM_IP>"
 
 tun0_precheck_or_guide(){
+  echo "[wizard] REQUIRED in v2rayA: System TUN = enabled; Auto Route = disabled."
+  echo "[wizard] TGE owns transit policy routing and edge return routes."
   if ip link show tun0 >/dev/null 2>&1; then
     echo "[wizard] tun0 is already present."
     return 0
@@ -35,6 +37,7 @@ tun0_precheck_or_guide(){
   echo "- From Right-Above Dashboard Click Setting"
   echo "- Set Transparent Proxy/System Proxy --> On: Do Not Split Traffic"
   echo "- Set Transpatent Proxy/System Proxy Implementation --> system tun"
+  echo "- Keep Auto Route --> Off/Disabled (required before Start and TGE Activate)"
   echo "- Set Prevent DNS Spoofing --> Forward DNS Request"
   echo "- (optional) Set Automatically Update Subscriptions --> Update When Service Start"
   echo "- Click On Save and Apply"
@@ -228,12 +231,8 @@ PY
 
 default_gateway_for_iface(){
   local iface="$1"
-  local gw
-  gw="$(ip route show default dev "$iface" 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n1)"
-  if [[ -z "$gw" ]]; then
-    gw="$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' | head -n1)"
-  fi
-  echo "$gw"
+  ip -4 route show table main default dev "$iface" 2>/dev/null |
+    awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") {seen[$(i+1)]=1}} END {for (gw in seen) {count++; value=gw} if(count==1) print value}'
 }
 
 
@@ -300,6 +299,7 @@ gre_tun_ip=""
 gre_mtu=""
 mss=""
 direct_edge_gw=""
+edge_return_cidrs=""
 
 if [[ "$edge_mode" == "gre" ]]; then
   read -r -p "Confirm local GRE source IP [${local_ip}]: " gre_local_ip
@@ -346,6 +346,11 @@ else
   if [[ -n "$direct_edge_gw" ]]; then
     validate_ipv4 "$direct_edge_gw"
   fi
+  read -r -p "Additional on-link edge/probe return IPs or CIDRs, comma-separated [${default_edge_return_cidrs}] (optional): " edge_return_cidrs
+  edge_return_cidrs="${edge_return_cidrs:-$default_edge_return_cidrs}"
+  for c in $(echo "$edge_return_cidrs" | tr ',' ' '); do
+    if [[ "$c" == */* ]]; then validate_cidr "$c"; else validate_ipv4 "$c"; fi
+  done
 fi
 
 # 4.4 LAN CIDRs (multiple)
@@ -391,6 +396,7 @@ TGE_EGRESS_MODE="$egress_mode"
 TGE_EDGE_MODE="$edge_mode"
 PRIMARY_NIC="$nic"
 DIRECT_EDGE_GW="$direct_edge_gw"
+EDGE_RETURN_CIDRS="$edge_return_cidrs"
 SERVER_GATEWAY="$server_gateway"
 SERVER_GATEWAY_IF="$server_gateway_if"
 WIREGUARD_IF="$wireguard_if"
@@ -444,6 +450,8 @@ if [[ "$egress_mode" == "v2raya_tun" ]]; then
   echo "=== v2rayA GUI ==="
   echo "Open: http://$local_ip:$v2raya_port  (or server main IP)"
   echo "Configure outbound and enable system-tun transparent proxy."
+  echo "REQUIRED before v2rayA Start and TGE Activate: System TUN=enabled, Auto Route=disabled."
+  echo "TGE manages transit policy routing and edge return routes; v2rayA Auto Route must stay off."
   echo
   if ! ip link show tun0 >/dev/null 2>&1; then
     echo "NOTE: tun0 is not present yet. Apply will run automatically when tun0 appears (systemd path+timer)."

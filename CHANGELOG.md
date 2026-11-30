@@ -4,7 +4,19 @@ This changelog records verified TGE changes from the Runovel migration onward. E
 
 ## [Unreleased]
 
-No changes yet.
+## [1.2.7] - 2026-11-30
+
+### Fixed
+
+- Create and validate the iproute2 table mapping idempotently on fresh hosts, including missing `/etc/iproute2` state and explicit name/ID conflict errors.
+- Make apply service triggers genuinely re-runnable, repair recreated-interface/deleted-route state, preserve activation across upgrades, and keep Deactivate from re-adding routes.
+- Add fail-closed policy rules so selected traffic cannot fall through to the host main default while the tunnel route is absent.
+- Add Direct edge/probe on-link return routes and keep GRE inner-peer and outer-endpoint routing roles distinct.
+
+### Changed
+
+- Report policy default, table mapping, fail-closed rules, and edge return paths separately in `tge-health`.
+- Document that v2rayA System TUN must be enabled and Auto Route disabled before Start/Activate in both Direct and GRE modes.
 
 ## [1.2.6] - 2026-07-29
 
@@ -59,6 +71,7 @@ No changes yet.
 - [v1.0.1](https://github.com/runovelhq/tge/releases/tag/v1.0.1)
 - [v1.0.0](https://github.com/runovelhq/tge/tree/v1.0.0)
 
-[Unreleased]: https://github.com/runovelhq/tge/compare/v1.2.6...HEAD
+[Unreleased]: https://github.com/runovelhq/tge/compare/v1.2.7...HEAD
+[1.2.7]: https://github.com/runovelhq/tge/releases/tag/v1.2.7
 [1.2.6]: https://github.com/runovelhq/tge/releases/tag/v1.2.6
 [v1.2.5]: https://github.com/runovelhq/tge/releases/tag/v1.2.5
